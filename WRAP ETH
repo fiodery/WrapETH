@@ -1,0 +1,176 @@
+// wrap-unwrap-weth.js
+// Универсальный скрипт для WRAP / UNWRAP ETH <-> WETH на Base
+
+import { ethers } from "ethers";
+
+// ========== КОНФИГ ==========
+
+const CONFIG = {
+  RPC_URL: "https://rpc.ankr.com/base/8a43028ec8b9e0d011206a18ab3b752c94f7077e9a33dc937388660801d359c4",
+  PRIVATE_KEY: "0x583190cf43bfad207834eea0c63a5e80dd606f3adc509c17ef310d295f203801", // ЗАМЕНИ
+
+  // WETH на Base
+  WETH: "0x4200000000000000000000000000000000000006",
+
+  // Режим:
+  //  - "WRAP"   : ETH -> WETH
+  //  - "UNWRAP" : WETH -> ETH
+  MODE: "WRAP", // "WRAP" | "UNWRAP"
+
+  // Режим количества:
+  //  - "PERCENT": в процентах (через BPS)
+  //  - "FIXED"  : фиксированная сумма
+  AMOUNT_MODE: "PERCENT", // "PERCENT" | "FIXED"
+
+  // Если PERCENT:
+  //  10000 BPS = 100%
+  PERCENT_BPS: 10000,
+
+  // Если FIXED:
+  //  - для WRAP: ETH в виде строки
+  //  - для UNWRAP: WETH в виде строки (в ETH-эквиваленте)
+  FIXED_AMOUNT_ETH: "0.001",
+
+  // Для WRAP: оставить немного ETH на газ
+  GAS_RESERVE_ETH: "0.0005", // 0.0005 ETH остаётся нетронутым
+};
+
+// ========== ABI ==========
+
+const WETH_ABI = [
+  "function deposit() payable",
+  "function withdraw(uint256)",
+  "function balanceOf(address) view returns (uint256)",
+];
+
+// ========== HELPERS ==========
+
+function formatEth(amount) {
+  return ethers.formatEther(amount);
+}
+
+// ========== MAIN ==========
+
+async function main() {
+  const provider = new ethers.JsonRpcProvider(CONFIG.RPC_URL);
+  const wallet = new ethers.Wallet(CONFIG.PRIVATE_KEY, provider);
+  const weth = new ethers.Contract(CONFIG.WETH, WETH_ABI, wallet);
+
+  console.log("Wallet:", wallet.address);
+
+  const [ethBal, wethBal] = await Promise.all([
+    provider.getBalance(wallet.address),
+    weth.balanceOf(wallet.address),
+  ]);
+
+  console.log("=== Балансы ДО ===");
+  console.log("ETH :", formatEth(ethBal));
+  console.log("WETH:", formatEth(wethBal));
+
+  if (CONFIG.MODE === "WRAP") {
+    await doWrap({ provider, wallet, weth, ethBal });
+  } else if (CONFIG.MODE === "UNWRAP") {
+    await doUnwrap({ provider, wallet, weth, wethBal });
+  } else {
+    throw new Error("Неизвестный MODE. Используй WRAP или UNWRAP.");
+  }
+
+  const [ethBalAfter, wethBalAfter] = await Promise.all([
+    provider.getBalance(wallet.address),
+    weth.balanceOf(wallet.address),
+  ]);
+
+  console.log("=== Балансы ПОСЛЕ ===");
+  console.log("ETH :", formatEth(ethBalAfter));
+  console.log("WETH:", formatEth(wethBalAfter));
+}
+
+// ---------- WRAP ETH -> WETH ----------
+
+async function doWrap({ provider, wallet, weth, ethBal }) {
+  console.log("\n[WRAP] ETH → WETH");
+
+  const gasReserve = ethers.parseEther(CONFIG.GAS_RESERVE_ETH);
+  let available = ethBal > gasReserve ? ethBal - gasReserve : 0n;
+
+  if (available === 0n) {
+    console.log("Недостаточно ETH (с учётом резерва на газ), выходим.");
+    return;
+  }
+
+  let amount;
+  if (CONFIG.AMOUNT_MODE === "PERCENT") {
+    amount = (available * BigInt(CONFIG.PERCENT_BPS)) / 10000n;
+  } else if (CONFIG.AMOUNT_MODE === "FIXED") {
+    amount = ethers.parseEther(CONFIG.FIXED_AMOUNT_ETH);
+    // Не даём уйти за пределы доступного ETH с резервом
+    if (amount > available) {
+      console.log(
+        `FIXED amount больше доступного с учётом резерва, режем до ${formatEth(
+          available
+        )} ETH`
+      );
+      amount = available;
+    }
+  } else {
+    throw new Error("Unknown AMOUNT_MODE");
+  }
+
+  if (amount === 0n) {
+    console.log("amount == 0, WRAP не имеет смысла.");
+    return;
+  }
+
+  console.log(
+    `→ Заворачиваем ${formatEth(amount)} ETH в WETH...`
+  );
+
+  const tx = await weth.deposit({
+    value: amount,
+    // gasLimit можно при желании задать руками
+    // gasLimit: 200_000n
+  });
+  console.log("  tx hash:", tx.hash);
+  await tx.wait();
+  console.log("  WRAP завершён.");
+}
+
+// ---------- UNWRAP WETH -> ETH ----------
+
+async function doUnwrap({ provider, wallet, weth, wethBal }) {
+  console.log("\n[UNWRAP] WETH → ETH");
+
+  if (wethBal === 0n) {
+    console.log("Баланс WETH = 0, нечего разворачивать.");
+    return;
+  }
+
+  let amount;
+  if (CONFIG.AMOUNT_MODE === "PERCENT") {
+    amount = (wethBal * BigInt(CONFIG.PERCENT_BPS)) / 10000n;
+  } else if (CONFIG.AMOUNT_MODE === "FIXED") {
+    // FIXED_AMOUNT_ETH трактуем как "сколько WETH (в ETH-эквиваленте) разворачивать"
+    const fixed = ethers.parseEther(CONFIG.FIXED_AMOUNT_ETH);
+    amount = fixed > wethBal ? wethBal : fixed;
+  } else {
+    throw new Error("Unknown AMOUNT_MODE");
+  }
+
+  if (amount === 0n) {
+    console.log("amount == 0, UNWRAP не имеет смысла.");
+    return;
+  }
+
+  console.log(
+    `→ Разворачиваем ${formatEth(amount)} WETH в ETH...`
+  );
+
+  const tx = await weth.withdraw(amount, {
+    // gasLimit: 200_000n
+  });
+  console.log("  tx hash:", tx.hash);
+  await tx.wait();
+  console.log("  UNWRAP завершён.");
+}
+
+main().catch(console.error);
